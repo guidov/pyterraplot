@@ -14,6 +14,7 @@ import struct
 import math
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 
@@ -77,6 +78,11 @@ def _decode_field_binary(b64: str) -> dict:
 
     return dict(magic=magic, version=version, nlon=nlon, nlat=nlat,
                 lons=lons, lats=lats, field=field.reshape(nlat, nlon), **meta)
+
+
+def _embedded_frames(html: str) -> dict:
+    """Decode the frames payload an animated page embeds."""
+    return _decode_frames_binary(html.split('await unpackFrames("')[1].split('"')[0])
 
 
 def _decode_frames_binary(b64: str) -> dict:
@@ -288,22 +294,22 @@ class TestToHtmlProjections:
     def test_coastlines_added_by_default(self, tmp_path):
         da  = make_da()
         out = da.tp.to_html(tmp_path / "cl.html", projection="mercator", binary=False)
-        assert "addFeature('coastlines'" in out.read_text()
+        assert 'addFeature("coastlines"' in out.read_text()
 
     def test_coastlines_suppressed(self, tmp_path):
         da  = make_da()
         out = da.tp.to_html(tmp_path / "nocl.html", projection="mercator",
                             coastlines=False, binary=False)
-        assert "addFeature('coastlines'" not in out.read_text()
+        assert 'addFeature("coastlines"' not in out.read_text()
 
     def test_globe_coastlines_neon(self, tmp_path):
         da  = make_da()
         out = da.tp.to_html(tmp_path / "neon.html", binary=False,
                             earth_surface="none", coastlines=True, spin=False)
         html = out.read_text()
-        assert "earthSurface: 'none'" in html
-        assert "addFeature('coastlines', { color: '#39FF14'" in html
-        assert "autoRotate: false" in html
+        assert '"earthSurface": "none"' in html
+        assert 'addFeature("coastlines", {"color": "#39FF14"' in html
+        assert '"autoRotate": false' in html
 
     def test_center_embedded_in_js(self, tmp_path):
         da  = make_da()
@@ -327,14 +333,14 @@ class TestToHtmlProjections:
                             kind="contourf", levels=8, binary=False)
         content = out.read_text()
         assert "contourf" in content
-        assert "levels: 8" in content
+        assert '"levels": 8' in content
 
     def test_pcolormesh_kind(self, tmp_path):
         da  = make_da()
         out = da.tp.to_html(tmp_path / "pcm.html", projection="naturalEarth", binary=False)
         content = out.read_text()
         assert "pcolormesh" in content
-        assert "levels: null" in content
+        assert '"levels"' not in content.split("map.pcolormesh(")[1].split(";")[0]
 
     @pytest.mark.parametrize("cmap", [
         "viridis", "plasma", "RdBu_r", "RdYlBu_r", "Spectral_r",
@@ -386,20 +392,41 @@ class TestFramesToHtml:
         assert "await unpackFrames(" in content
         assert "H4sI" in content
 
-    def test_correct_frame_count_in_scrubber(self, tmp_path):
-        ntime = 7
-        da  = make_time_da(ntime=ntime)
+    def test_every_frame_embedded(self, tmp_path):
+        da  = make_time_da(ntime=7)
         out = da.tp.frames_to_html(tmp_path / "anim.html", dim="time")
-        # max attribute of scrubber should be ntime - 1
-        assert f'max="{ntime - 1}"' in out.read_text()
+        assert _embedded_frames(out.read_text())["n_frames"] == 7
 
-    def test_play_pause_button_present(self, tmp_path):
+    def test_animation_controls_present(self, tmp_path):
         da  = make_time_da()
         out = da.tp.frames_to_html(tmp_path / "anim.html", dim="time")
         content = out.read_text()
-        assert "play-btn" in content
-        assert "scrubber" in content
-        assert "frame-label" in content
+        assert '<div id="controls"></div>' in content
+        assert "new AnimationControls(document.getElementById('controls'), A0" in content
+
+    def test_frame_labels_are_readable_dates(self, tmp_path):
+        da  = make_time_da(ntime=3)
+        da["time"] = pd.date_range("2026-12-14", periods=3, freq="6h")
+        out = da.tp.frames_to_html(tmp_path / "anim.html", dim="time")
+        labels = _embedded_frames(out.read_text())["coord_values"]
+        assert labels == ["2026-12-14", "2026-12-14 06:00", "2026-12-14 12:00"]
+
+    def test_lead_time_labels(self, tmp_path):
+        da  = make_time_da(ntime=2)
+        da["time"] = pd.to_timedelta([0, 6], unit="h")
+        out = da.tp.frames_to_html(tmp_path / "anim.html", dim="time")
+        assert _embedded_frames(out.read_text())["coord_values"] == ["+0 h", "+6 h"]
+
+    def test_frame_labels_from_strftime(self, tmp_path):
+        da  = make_time_da(ntime=2)
+        da["time"] = pd.date_range("2026-12-14", periods=2, freq="D")
+        out = da.tp.frames_to_html(tmp_path / "anim.html", dim="time", labels="%a %d %b")
+        assert _embedded_frames(out.read_text())["coord_values"] == ["Mon 14 Dec", "Tue 15 Dec"]
+
+    def test_wrong_label_count_raises(self, tmp_path):
+        with pytest.raises(ValueError, match="2 labels for 3 frames"):
+            make_time_da(ntime=3).tp.frames_to_html(tmp_path / "a.html", dim="time",
+                                                    labels=["a", "b"])
 
     def test_animation_uses_geomap_with_projection(self, tmp_path):
         da  = make_time_da()
@@ -462,7 +489,7 @@ class TestEdgeCases:
     def test_single_frame_animation(self, tmp_path):
         da = make_time_da(ntime=1)
         out = da.tp.frames_to_html(tmp_path / "single.html", dim="time")
-        assert 'max="0"' in out.read_text()
+        assert _embedded_frames(out.read_text())["n_frames"] == 1
 
     def test_descending_lats_preserved(self):
         """Lats stored descending in binary should come back in the same order."""

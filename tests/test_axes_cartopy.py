@@ -39,7 +39,7 @@ def make_uv():
 
 def ctor_opts(html: str) -> dict:
     """Parse the GeoMap constructor options object out of the emitted page."""
-    marker = "new GeoMap('#map', "
+    marker = 'new GeoMap("#map", '
     tail = html.rsplit(marker, 1)[1]
     return json.loads(tail[:tail.index(");")])
 
@@ -94,12 +94,12 @@ class TestProjectionArgument:
         assert ctor_opts(ax.to_html(tmp_path / "c.html").read_text())["center"] == [45, 10]
 
     def test_string_projection_still_works(self, tmp_path):
-        ax = Axes(globe=False, projection="naturalEarth")
+        ax = Axes(projection="naturalEarth")
         ax.pcolormesh(make_da(), cmap="viridis")
-        assert "new GeoMap('#map'" in ax.to_html(tmp_path / "s.html").read_text()
+        assert 'new GeoMap("#map"' in ax.to_html(tmp_path / "s.html").read_text()
 
     def test_unknown_string_projection_passes_through(self, tmp_path):
-        ax = Axes(globe=False, projection="someFutureProjection")
+        ax = Axes(projection="someFutureProjection")
         ax.pcolormesh(make_da(), cmap="viridis")
         opts = ctor_opts(ax.to_html(tmp_path / "u.html").read_text())
         assert opts["projection"] == "someFutureProjection"
@@ -107,12 +107,6 @@ class TestProjectionArgument:
     def test_transform_crs_rejected_as_projection(self):
         with pytest.raises(TypeError, match="transform"):
             Axes(projection=ccrs.Geodetic())
-
-    def test_conflicting_globe_flag_rejected(self):
-        with pytest.raises(ValueError, match="globe=True"):
-            Axes(projection=ccrs.Robinson(), globe=True)
-        with pytest.raises(ValueError, match="globe=False"):
-            Axes(projection=ccrs.Globe3D(), globe=False)
 
     def test_bad_projection_type_rejected(self):
         with pytest.raises(TypeError, match="projection must be"):
@@ -124,7 +118,7 @@ class TestFeatures:
         ax = Axes(projection=ccrs.PlateCarree())
         ax.add_feature(cfeature.LAND)
         html = ax.to_html(tmp_path / "land.html").read_text()
-        assert "addFeature('land'" in html
+        assert 'addFeature("land"' in html
         assert '"fill": "#3b3b32"' in html
 
     def test_with_scale_emits_resolution(self, tmp_path):
@@ -160,7 +154,7 @@ class TestFeatures:
         html = ax.to_html(tmp_path / "all.html").read_text()
         for name in ("land", "ocean", "lakes", "rivers", "states",
                      "borders", "coastlines"):
-            assert f"addFeature('{name}'" in html
+            assert f'addFeature("{name}"' in html
 
     def test_coastlines_resolution(self, tmp_path):
         ax = Axes(projection=ccrs.PlateCarree())

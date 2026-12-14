@@ -193,8 +193,8 @@ not modelled — terraplot renders on a sphere, so cartopy's
 `globe=ccrs.Globe(ellipse=...)` has no counterpart.
 
 Without a `projection=`, an Axes renders the interactive 3D globe, as before;
-`projection=ccrs.Globe3D()` is the explicit spelling of that default. The
-legacy `globe=False, projection="naturalEarth"` form still works.
+`projection=ccrs.Globe3D()` is the explicit spelling of that default. A bare
+terraplot projection name such as `projection="naturalEarth"` also works.
 
 ### Primitives
 
@@ -218,8 +218,8 @@ legacy `globe=False, projection="naturalEarth"` form still works.
 | `set_extent([lon0, lon1, lat0, lat1])` / `set_global()` / `set_center(lon, lat)` | the view |
 | `stock_img()` / `background_img(url)` | blue-marble or custom basemap image |
 | `set_title(text)` / `legend(loc=)` | labelling; `legend` picks up any layer given `label=` |
-| `colorbar(cmap=, vmin=, vmax=, label=, orientation=, scale=, ticks=)` | override the auto-derived colorbar |
-| `animate(da, dim="step", kind="contourf", interval=800)` | frame animation; static layers stay on top |
+| `colorbar(da=None, cmap=, vmin=, vmax=, label=, orientation=, position=, ticks=, format=)` | override the auto-derived colorbar |
+| `animate(da, dim="step", kind="contourf", interval=800, labels=, controls=True)` | frame animation with play/pause and a time slider; static layers stay on top |
 | `to_html(path)` / `savefig(path)` | write the self-contained page |
 
 Features come from Natural Earth at three resolutions — `'110m'` (default),
@@ -229,6 +229,17 @@ Features come from Natural Earth at three resolutions — `'110m'` (default),
 
 `plot(..., transform=ccrs.Geodetic())` follows great circles between vertices;
 `transform=ccrs.PlateCarree()` (the default) keeps segments straight in lon/lat.
+
+A colorbar takes its colormap, range, `scale` and — for `contourf` — its
+`levels` from the field it describes, so the bar shows exactly the colours on
+the map. Ticks sit at their values (a log bar spaces decades evenly), and
+`format=` takes `'.0f'`, `'.2g'`, `'d'` or `'.0%'`.
+
+`animate()` labels frames from the animated coordinate: datetimes read
+`2026-12-14 12:00`, timedeltas `+6 h`. Pass a strftime format
+(`labels="%a %d %b %H UTC"`) or one string per frame to override. The time
+slider is keyboard-operable and announces each label to screen readers; the
+animation starts paused for visitors who prefer reduced motion.
 
 Primitives that only exist for flat maps (`gridlines`, `plot`, `scatter`,
 `text`, `barbs`, `streamplot`, `tissot`, `add_geometries`, `quiver`, `marker`)
@@ -334,7 +345,7 @@ Serialise each slice along `dim` as a frame. Essential for S2S lead-time animati
 ```python
 # All 46 lead-time steps of an ECMWF ENS run
 frames = ds["t2m"].tp.frames(dim="time")
-# Each frame: { lons, lats, field, frame: 0..45, coord_value: "2026-04-25" }
+# Each frame: { lons, lats, field, frame: 0..45, coord_value: "2026-04-25 06:00" }
 ```
 
 ### `.tp.frames_compact(dim, ...)` → `dict`
@@ -349,7 +360,8 @@ compact = ds["t2m"].tp.frames_compact(dim="step")
 ```
 
 Also `.tp.frames_to_json(path, dim)` for static hosting, and
-`.tp.frames_to_html(path, dim, ...)` for a self-contained animated HTML export.
+`.tp.frames_to_html(path, dim, ...)` for a self-contained animated HTML export
+(the one-call form of `Axes.animate`).
 
 ### Module-level: `pack_field`, `pack_frames`, `to_cog`
 

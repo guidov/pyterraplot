@@ -8,6 +8,7 @@ field is a 2D list [j][i] where:
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -24,16 +25,12 @@ def _find_dim(da: xr.DataArray, candidates: set[str]) -> str:
     for dim in da.dims:
         if dim.lower() in candidates:
             return dim
-    # fall back to cf_xarray if installed
-    try:
-        import cf_xarray  # noqa: F401
-        axis_map = da.cf.axes
-        if "X" in axis_map and candidates == _LON_NAMES:
-            return axis_map["X"][0]
-        if "Y" in axis_map and candidates == _LAT_NAMES:
-            return axis_map["Y"][0]
-    except (ImportError, Exception):
-        pass
+    # Unconventional names: CF axis attributes identify them when cf_xarray is installed.
+    if importlib.util.find_spec("cf_xarray") is not None:
+        import cf_xarray  # noqa: F401 — registers the .cf accessor
+        axis = da.cf.axes.get("X" if candidates is _LON_NAMES else "Y")
+        if axis:
+            return axis[0]
     raise ValueError(
         f"Cannot identify {'longitude' if candidates == _LON_NAMES else 'latitude'} "
         f"dimension. dims present: {list(da.dims)}. "

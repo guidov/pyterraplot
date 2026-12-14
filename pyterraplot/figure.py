@@ -29,8 +29,8 @@ from typing import Any
 
 import numpy as np
 
-from .axes import Axes, _LEGEND_CSS, _payload_decls, _esc
-from .accessor import _IMPORTMAP, _SHARED_CSS, _load_terraplot_bundle
+from .axes import Axes, _LEGEND_CSS, _anim_vars, _payload_decls
+from .page import IMPORTMAP, SHARED_CSS, esc, iframe, load_bundle
 
 __all__ = ["Figure", "figure", "subplots"]
 
@@ -55,7 +55,7 @@ class Figure:
         # One registry for the whole figure so a field shared between panels
         # is packed into the page a single time.
         self._payloads: dict[int, dict[str, Any]] = {}
-        self._cbar: dict[str, Any] | None = None
+        self._cbar: tuple[Axes, dict[str, Any]] | None = None
 
     # ── panel construction ───────────────────────────────────────────────────
 
@@ -108,37 +108,16 @@ class Figure:
                  label: str | None = None, **opts) -> "Figure":
         """Add one colorbar for the whole figure, below the panel grid.
 
-        Without explicit ``cmap``/``vmin``/``vmax`` the settings are taken from
-        the first filled field layer of ``ax`` (or of the first panel that has
-        one), so a shared scale set on the panels carries through.
+        Colours, scale and banding follow the newest filled field (or the
+        animation) of ``ax``, by default the first panel that has one, unless
+        given here; the range spans every field in the figure. ``opts`` are
+        further terraplot Colorbar options, as for :meth:`Axes.colorbar`.
         """
-        source = ax or next((a for a in self._axes
-                             if any(c[0] == "field" for c in a._calls)), None)
-        cfg: dict[str, Any] = dict(opts)
-        if source is not None:
-            field_opts = next(
-                (c[3] for c in source._calls
-                 if c[0] == "field" and c[1] in ("pcolormesh", "contourf")),
-                {},
-            )
-            cfg.setdefault("cmap", cmap or field_opts.get("cmap", "viridis"))
-            cfg.setdefault("vmin", vmin if vmin is not None else field_opts.get("vmin"))
-            cfg.setdefault("vmax", vmax if vmax is not None else field_opts.get("vmax"))
-        else:
-            cfg.setdefault("cmap", cmap or "viridis")
-            cfg.setdefault("vmin", vmin)
-            cfg.setdefault("vmax", vmax)
-        if label is None and source is not None:
-            first = next(iter(source._payloads.values()), None)
-            if first:
-                p = first["payload"]
-                ln = p.get("long_name") or p.get("name") or ""
-                u = p.get("units", "")
-                label = f"{ln} [{u}]" if u else ln
-        if label:
-            cfg["label"] = label
-        cfg.setdefault("ticks", 5)
-        self._cbar = cfg
+        source = ax or next((a for a in self._axes if a._colorbar_source("map") is not None), None)
+        if source is None:
+            raise ValueError("Figure.colorbar() needs a panel with a field layer or an animation")
+        given = dict(opts, cmap=cmap, vmin=vmin, vmax=vmax, label=label)
+        self._cbar = (source, {k: v for k, v in given.items() if v is not None})
         return self
 
     # ── rendering ────────────────────────────────────────────────────────────
@@ -157,15 +136,7 @@ class Figure:
         return self.to_html(path, **kw)
 
     def _repr_html_(self) -> str:
-        try:
-            html = self._render_html(title=self._suptitle, height_px=460)
-            srcdoc = html.replace("&", "&amp;").replace('"', "&quot;")
-            return (
-                f'<iframe srcdoc="{srcdoc}" width="100%" height="480" '
-                f'style="border:1px solid rgba(255,255,255,.1); border-radius:6px;"></iframe>'
-            )
-        except Exception as e:  # pragma: no cover — Jupyter must never crash
-            return f"<pre>pyterraplot Figure render failed: {e}</pre>"
+        return iframe(self._render_html(title=self._suptitle, height_px=460), 480)
 
     def _render_html(self, *, title: str | None = None, binary: bool = True,
                      terraplot_bundle=None, height_px: int | None = None) -> str:
@@ -174,7 +145,6 @@ class Figure:
                 "Figure has no panels — call fig.add_subplot(...) or use "
                 "pyterraplot.subplots(nrows, ncols)."
             )
-        bundle_js = _load_terraplot_bundle(terraplot_bundle)
         page_title = title or self._suptitle or "terraplot"
 
         panels, ctors, layer_lines, anim_lines = [], [], [], []
@@ -183,41 +153,37 @@ class Figure:
             map_id = f"map{i}"
             style = (f"grid-row: {row + 1} / span {rspan}; "
                      f"grid-column: {col + 1} / span {cspan};")
-            panel_title = (f'<div class="tp-panel-title">{_esc(ax._title)}</div>'
+            panel_title = (f'<div class="tp-panel-title">{esc(ax._title)}</div>'
                            if ax._title else "")
+            cbar_div = (f'<div id="cbar-{map_id}"></div>'
+                        if any(c[0] == "colorbar" for c in ax._calls) else "")
+            pinned = ax._colorbar_pinned()
             panels.append(
                 f'<div class="tp-panel" style="{style}">{panel_title}'
                 f'<div class="tp-map" id="{map_id}"></div>'
-                f'<div class="tp-panel-cbar" id="cbar-{map_id}"></div>'
+                f'{cbar_div if pinned else ""}'
+                f'<div class="tp-panel-dock">{"" if pinned else cbar_div}'
+                f'{ax._controls_div(f"anim-{map_id}")}</div>'
                 f'{ax._legend_html()}</div>'
             )
             ctors.append(ax._ctor_js(map_id, f"#{map_id}"))
-            lines, _ = ax._layers_js(map_id, cbar_host=f"#cbar-{map_id}")
+            ctors.append(ax._anim_decl_js(map_id))
+            lines, _ = ax._layers_js(map_id, f"document.getElementById('cbar-{map_id}')")
             layer_lines.extend(lines)
-            anim = ax._anim_js(map_id)
-            if anim:
-                anim_lines.append(anim)
+            anim_lines.append(ax._anim_start_js(map_id, f"document.getElementById('anim-{map_id}')"))
 
         decls = _payload_decls(self._payloads, binary)
 
         cbar_js = ""
         if self._cbar is not None:
-            cvar = next(iter(self._payloads.values()), None)
-            field_ref = f"{cvar['var']}.field" if cvar else "[]"
-            cbar_js = f"""(() => {{
-  const cbarOpts = {json.dumps(self._cbar)};
-  let lo = cbarOpts.vmin, hi = cbarOpts.vmax;
-  const f = {field_ref};
-  if (lo == null || hi == null) {{
-    lo = Infinity; hi = -Infinity;
-    const iterable = ArrayBuffer.isView(f) ? f : f.flat(Infinity);
-    for (const v of iterable) {{
-      if (v != null && isFinite(v)) {{ if (v < lo) lo = v; if (v > hi) hi = v; }}
-    }}
-    cbarOpts.vmin = lo; cbarOpts.vmax = hi;
-  }}
-  new Colorbar(document.getElementById('fig-cbar'), cbarOpts);
-}})();"""
+            source, cfg = self._cbar
+            map_var = f"map{self._axes.index(source)}"
+            field_opts, payload, _ = source._colorbar_source(map_var)
+            fields = [f"{e['var']}.field" for e in self._payloads.values()]
+            fields += [f"...{_anim_vars(f'map{i}')[0]}.frames.map(f => f.field)"
+                       for i, ax in enumerate(self._axes) if ax._anim]
+            cbar_js = Axes._colorbar_stmt("document.getElementById('fig-cbar')", cfg,
+                                          field_opts, payload, f"[{', '.join(fields)}]")
 
         # Figure geometry: an explicit figsize pins a canvas, otherwise the grid
         # fills the viewport.
@@ -230,7 +196,7 @@ class Figure:
             frame_css = f"width: 100vw; height: {height_px or 0}px;" if height_px \
                 else "width: 100vw; height: 100vh;"
 
-        suptitle_html = (f'<div id="suptitle">{_esc(self._suptitle)}</div>'
+        suptitle_html = (f'<div id="suptitle">{esc(self._suptitle)}</div>'
                          if self._suptitle else "")
         cbar_html = '<div id="fig-cbar"></div>' if self._cbar is not None else ""
 
@@ -239,9 +205,9 @@ class Figure:
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{_esc(page_title)}</title>
+<title>{esc(page_title)}</title>
 <style>
-{_SHARED_CSS}
+{SHARED_CSS}
 {_LEGEND_CSS}
   body {{ background: {self.background}; display: flex; flex-direction: column;
          align-items: center; }}
@@ -258,7 +224,7 @@ class Figure:
   }}
   .tp-panel {{ position: relative; min-width: 0; min-height: 0;
                border: 1px solid rgba(255,255,255,.08); border-radius: 4px;
-               overflow: hidden; }}
+               overflow: hidden; contain: layout; }}  /* pins a positioned colorbar to the panel */
   .tp-map {{ position: absolute; inset: 0; }}
   .tp-panel-title {{
     position: absolute; top: .4rem; left: 50%; transform: translateX(-50%);
@@ -266,9 +232,10 @@ class Figure:
     border-radius: 4px; font-size: .74rem; color: #e2e8f0;
     white-space: nowrap; pointer-events: none;
   }}
-  .tp-panel-cbar {{
+  .tp-panel-dock {{
     position: absolute; bottom: .4rem; left: 50%; transform: translateX(-50%);
-    z-index: 110;
+    display: flex; flex-direction: column; align-items: center; gap: .4rem;
+    z-index: 110; max-width: calc(100% - .8rem);
   }}
   #fig-cbar {{ padding: .4rem 0 1rem; }}
 </style>
@@ -279,9 +246,9 @@ class Figure:
 {chr(10).join(panels)}
 </div>
 {cbar_html}
-{_IMPORTMAP}
+{IMPORTMAP}
 <script type="module">
-{bundle_js}
+{load_bundle(terraplot_bundle)}
 
 {chr(10).join(decls)}
 {chr(10).join(ctors)}

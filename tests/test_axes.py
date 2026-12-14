@@ -32,8 +32,8 @@ class TestAxesGlobe:
         assert "map.contour(P0.lons" in html
         assert '"color": "#000000"' in html
         assert '"linewidth": 1.5' in html
-        assert "earthSurface: 'none'" in html
-        assert "autoRotate: false" in html
+        assert '"earthSurface": "none"' in html
+        assert '"autoRotate": false' in html
 
     def test_payload_deduped_for_shared_field(self, tmp_path):
         da = make_da()
@@ -59,7 +59,7 @@ class TestAxesGlobe:
         ax.contourf(make_da(), cmap="viridis")
         ax.coastlines(color="#00F0FF", width=3)
         html = ax.to_html(tmp_path / "cl.html").read_text()
-        assert "addFeature('coastlines', {\"color\": \"#00F0FF\"" in html
+        assert 'addFeature("coastlines", {"color": "#00F0FF"' in html
         assert '"linewidth": 3' in html
 
     def test_title_in_label_and_doctitle(self, tmp_path):
@@ -88,7 +88,7 @@ class TestAxesGlobe:
         ax.pcolormesh(da, cmap="plasma")
         ax.colorbar(orientation="vertical", position="right", scale="sqrt", ticks=[0, 5, 10, 20])
         html = ax.to_html(tmp_path / "cbar.html").read_text()
-        assert "new Colorbar(host, cbarOpts)" in html
+        assert "new Colorbar(document.getElementById('colorbar'), cbarOpts)" in html
         assert '"orientation": "vertical"' in html
         assert '"position": "right"' in html
         assert '"scale": "sqrt"' in html
@@ -98,34 +98,117 @@ class TestAxesGlobe:
         ax = Axes()
         ax.cities(color="#ffffff", opacity=0.8)
         html = ax.to_html(tmp_path / "cities.html").read_text()
-        assert "addFeature('cities', {\"color\": \"#ffffff\", \"opacity\": 0.8})" in html
+        assert 'addFeature("cities", {"color": "#ffffff", "opacity": 0.8})' in html
 
     def test_empty_axes_still_renders(self, tmp_path):
         out = Axes().to_html(tmp_path / "empty.html")
         assert "GeoSphere" in out.read_text()
 
 
+def cbar_opts(html: str) -> str:
+    """The options literal of the page's colorbar statement."""
+    return html.split("const cbarOpts = ")[1].split(";")[0]
+
+
+class TestColorbar:
+    def test_follows_a_banded_field(self, tmp_path):
+        ax = Axes()
+        ax.contourf(make_da(), levels=[0, 5, 10, 20], cmap="YlGnBu", scale="sqrt")
+        opts = json.loads(cbar_opts(ax.to_html(tmp_path / "c.html").read_text()))
+        assert opts["levels"] == [0, 5, 10, 20]
+        assert (opts["cmap"], opts["scale"]) == ("YlGnBu", "sqrt")
+
+    def test_contourf_level_count_reaches_the_bar(self, tmp_path):
+        ax = Axes()
+        ax.contourf(make_da())
+        assert json.loads(cbar_opts(ax.to_html(tmp_path / "c.html").read_text()))["levels"] == 12
+
+    def test_smooth_field_bar_is_not_banded(self, tmp_path):
+        ax = Axes()
+        ax.pcolormesh(make_da(), levels=8)
+        assert "levels" not in json.loads(cbar_opts(ax.to_html(tmp_path / "c.html").read_text()))
+
+    def test_explicit_options_win(self, tmp_path):
+        ax = Axes()
+        ax.pcolormesh(make_da(), cmap="viridis", vmin=0, vmax=30)
+        ax.colorbar(cmap="magma", vmax=40, format=".0f", position="right")
+        opts = json.loads(cbar_opts(ax.to_html(tmp_path / "c.html").read_text()))
+        assert opts | {"label": None} == {"cmap": "magma", "vmin": 0, "vmax": 40, "format": ".0f",
+                                          "position": "right", "label": None}
+
+    def test_colorbar_of_a_named_field(self, tmp_path):
+        a, b = make_da(name="a", units="K"), make_da(name="b", units="hPa")
+        ax = Axes()
+        ax.pcolormesh(a, cmap="viridis")
+        ax.contourf(b, cmap="magma", levels=6)
+        ax.colorbar(a)
+        opts = json.loads(cbar_opts(ax.to_html(tmp_path / "c.html").read_text()))
+        assert (opts["cmap"], opts["label"]) == ("viridis", "test field [K]")
+        assert "levels" not in opts
+
+    def test_docked_by_default_pinned_when_positioned(self, tmp_path):
+        ax = Axes()
+        ax.pcolormesh(make_da())
+        assert '<div class="tp-dock"><div id="colorbar"></div></div>' in \
+            ax.to_html(tmp_path / "d.html").read_text()
+        ax.colorbar(position="right", orientation="vertical")
+        html = ax.to_html(tmp_path / "p.html").read_text()
+        assert '<div id="colorbar"></div><div class="tp-dock"></div>' in html
+
+    def test_contour_only_axes_has_no_default_bar(self, tmp_path):
+        ax = Axes()
+        ax.contour(make_da(), color="#000")
+        assert "new Colorbar(" not in ax.to_html(tmp_path / "c.html").read_text()
+
+    def test_colorbar_without_any_field_raises(self, tmp_path):
+        ax = Axes()
+        ax.colorbar()
+        with pytest.raises(ValueError, match="needs a field layer"):
+            ax.to_html(tmp_path / "c.html")
+
+
+class TestEscaping:
+    def test_title_and_label_are_escaped(self, tmp_path):
+        ax = Axes()
+        ax.pcolormesh(make_da(name="</title><script>x()</script>", units="a&b"))
+        ax.set_title("<b>T</b>")
+        html = ax.to_html(tmp_path / "e.html").read_text()
+        assert "<title>&lt;b&gt;T&lt;/b&gt;</title>" in html
+        assert "<script>x()" not in html.split("<script")[0] + html.split("</script>")[-1]
+        assert "a&amp;b" in html
+
+    def test_js_strings_are_json(self, tmp_path):
+        ax = Axes(earth_surface="it's")
+        ax.coastlines(color="o'clock")
+        html = ax.to_html(tmp_path / "e.html").read_text()
+        assert '"earthSurface": "it\'s"' in html
+        assert 'addFeature("coastlines", {"color": "o\'clock"' in html
+
+
+def test_repr_html_errors_are_raised():
+    ax = Axes()
+    ax.colorbar()
+    with pytest.raises(ValueError):
+        ax._repr_html_()
+
+
 class TestAxes2D:
     def test_projection_uses_geomap(self, tmp_path):
-        ax = Axes(globe=False, projection="naturalEarth")
+        ax = Axes(projection="naturalEarth")
         ax.pcolormesh(make_da(), cmap="RdBu_r")
         ax.contour(make_da(seed=2), levels=6, color="#222", linewidth=1.5)
         ax.coastlines()
         html = ax.to_html(tmp_path / "map.html").read_text()
-        assert "new GeoMap('#map'" in html
+        assert 'new GeoMap("#map"' in html
         assert "map.pcolormesh(" in html
         assert "map.contour(" in html
-        assert "addFeature('coastlines'" in html
+        assert 'addFeature("coastlines"' in html
 
     def test_marker(self, tmp_path):
-        ax = Axes(globe=False, projection="mercator")
+        ax = Axes(projection="mercator")
         ax.marker(52, -106, label="Prairies")
         html = ax.to_html(tmp_path / "m.html").read_text()
-        assert "map.marker(52, -106" in html
-
-    def test_globe_false_requires_projection(self):
-        with pytest.raises(ValueError):
-            Axes(globe=False)
+        assert "map.marker(52.0, -106.0" in html
 
     def test_marker_on_globe(self, tmp_path):
         ax = Axes()
@@ -147,8 +230,30 @@ class TestAxesAnimate:
         html = ax.to_html(tmp_path / "anim.html").read_text()
         assert "await unpackFrames(" in html
         assert "map.animate(F0" in html
-        assert "addFeature('coastlines'" in html
-        assert '"kind"' not in html.split("map.animate")[1].split(");")[0] or True
+        assert 'addFeature("coastlines"' in html
+
+    def test_controls_and_handle(self, tmp_path):
+        da = make_da().expand_dims(step=range(3))
+        ax = Axes()
+        ax.animate(da, dim="step", interval=400, loop=False)
+        html = ax.to_html(tmp_path / "anim.html").read_text()
+        assert ('const A0 = map.animate(F0, {"type": "pcolormesh", "interval": 400, '
+                '"loop": false, "layerOptions": {}});') in html
+        assert "new AnimationControls(document.getElementById('controls'), A0" in html
+
+    def test_controls_can_be_left_out(self, tmp_path):
+        ax = Axes()
+        ax.animate(make_da().expand_dims(step=range(2)), dim="step", controls=False)
+        html = ax.to_html(tmp_path / "anim.html").read_text()
+        assert "new AnimationControls(" not in html
+        assert '<div id="controls">' not in html
+
+    def test_colorbar_spans_every_frame(self, tmp_path):
+        ax = Axes()
+        ax.animate(make_da().expand_dims(step=range(2)), dim="step", cmap="magma")
+        html = ax.to_html(tmp_path / "anim.html").read_text()
+        assert "F0.frames.map(f => f.field).map(fieldExtent)" in html
+        assert '"cmap": "magma"' in cbar_opts(html)
 
     def test_second_animate_rejected(self):
         da = make_da().expand_dims(step=range(2))

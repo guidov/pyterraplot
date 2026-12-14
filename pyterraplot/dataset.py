@@ -12,12 +12,8 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
-from .serialize import serialize
-from .binary import pack_field
-from .accessor import (
-    _COLORBAR_JS, _IMPORTMAP, _SHARED_CSS, _cbar_opts_js,
-    _load_terraplot_bundle, _js,
-)
+from .axes import Axes
+from .figure import Figure
 
 
 @xr.register_dataset_accessor("tp")
@@ -98,100 +94,24 @@ class TerraplotDatasetAccessor:
         See `da.tp.to_html` for descriptions of the colour-field params.
         """
         ds = self._ds
-        u_da = ds[u]
-        v_da = ds[v]
-
-        u_payload = serialize(u_da, lon_dim=lon_dim, lat_dim=lat_dim, wrap_lon=wrap_lon)
-        v_payload = serialize(v_da, lon_dim=lon_dim, lat_dim=lat_dim, wrap_lon=wrap_lon)
-
+        kw = {"lon_dim": lon_dim, "lat_dim": lat_dim, "wrap_lon": wrap_lon}
+        ax = Axes(projection, center=center, extent=extent)
+        if coastlines:
+            ax.add_feature("coastlines")
         if background is not None:
-            bg_payload = serialize(ds[background], lon_dim=lon_dim, lat_dim=lat_dim, wrap_lon=wrap_lon)
-            bg_b64 = pack_field(bg_payload)
-            bg_long = bg_payload.get("long_name") or bg_payload.get("name") or background
-            bg_units = bg_payload.get("units", "")
-            label = f"{bg_long} [{bg_units}]" if bg_units else bg_long
-        else:
-            bg_payload = None
-            bg_b64 = None
-            label = f"{u} / {v}"
-
-        u_b64 = pack_field(u_payload)
-        v_b64 = pack_field(v_payload)
-        bundle_js = _load_terraplot_bundle(terraplot_bundle)
-
-        center_js = f"[{center[0]}, {center[1]}]"
-        extent_js = (f", extent: [{extent[0]}, {extent[1]}, {extent[2]}, {extent[3]}]"
-                     if extent else "")
-        coastlines_js = "map.addFeature('coastlines');" if coastlines else ""
-
-        bg_init = ""
-        if bg_b64 is not None:
-            bg_init = f"""
-const bg = await unpackField("{bg_b64}");
-map.pcolormesh(bg.lons, bg.lats, bg.field, {{
-  cmap: '{cmap}', alpha: {alpha},
-  vmin: {_js(vmin)}, vmax: {_js(vmax)},
-  name: bg.name, units: bg.units,
-}});
-"""
-
-        # Colorbar for the background field, using the same widget the
-        # DataArray exports drive. `bg` is declared by bg_init just above.
-        cbar_div = ""
-        colorbar_js = ""
-        if bg_b64 is not None:
-            cbar_div = '<div id="colorbar"></div>'
-            colorbar_js = (
-                _COLORBAR_JS
-                .replace("})(payload.field,", "})(bg.field,", 1)
-                .replace("CBAR_OPTS",
-                         _cbar_opts_js(cbar_opts or {}, cmap, vmin, vmax, label))
-            )
-
-        quiver_opts = (
-            f"density: {quiver_density if quiver_density is not None else 'null'}, "
-            f"scale: {quiver_scale}, "
-            f"color: '{quiver_color}', "
-            f"cmap: {('null' if quiver_cmap is None else repr(quiver_cmap))}"
-        )
-
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{title}</title>
-<style>
-{_SHARED_CSS}
-</style>
-</head>
-<body>
-<div id="map"></div>
-<div id="label">{label}</div>
-{cbar_div}
-{_IMPORTMAP}
-<script type="module">
-{bundle_js}
-
-const map = new GeoMap('#map', {{
-  projection: '{projection}',
-  center: {center_js}{extent_js},
-  background: 'transparent',
-  tooltip: true,
-}});
-{coastlines_js}
-{bg_init}
-
-const uData = await unpackField("{u_b64}");
-const vData = await unpackField("{v_b64}");
-map.quiver(uData.lons, uData.lats, uData.field, vData.field, {{ {quiver_opts} }});
-{colorbar_js}
-</script>
-</body>
-</html>"""
-        p = Path(path)
-        p.write_text(html)
-        return p
+            ax._field("pcolormesh", ds[background],
+                      {k: v for k, v in dict(cmap=cmap, alpha=alpha, vmin=vmin, vmax=vmax).items()
+                       if v is not None}, kw)
+            ax.colorbar(**(cbar_opts or {}))
+        u_da, v_da = ds[u], ds[v]
+        ax._register(u_da, **kw)        # registered first so quiver reuses these payloads
+        ax._register(v_da, **kw)
+        quiver_opts = dict(density=quiver_density, scale=quiver_scale,
+                           color=quiver_color, cmap=quiver_cmap)
+        ax.quiver(u_da, v_da, **{k: v for k, v in quiver_opts.items() if v is not None})
+        if background is None:
+            ax.set_title(f"{u} / {v}")
+        return ax.to_html(path, title=title, terraplot_bundle=terraplot_bundle)
 
     # ── Two-panel side-by-side comparison ────────────────────────────────────
 
@@ -223,97 +143,24 @@ map.quiver(uData.lons, uData.lats, uData.field, vData.field, {{ {quiver_opts} }}
         Sets a single shared color scale across both panels.
         """
         ds = self._ds
-        pa = serialize(ds[a], lon_dim=lon_dim, lat_dim=lat_dim, wrap_lon=wrap_lon)
-        pb = serialize(ds[b], lon_dim=lon_dim, lat_dim=lat_dim, wrap_lon=wrap_lon)
-
-        # Compute shared range across both fields
         if vmin is None or vmax is None:
-            arr_a = np.asarray([v for row in pa["field"] for v in row if v is not None])
-            arr_b = np.asarray([v for row in pb["field"] for v in row if v is not None])
-            both = np.concatenate([arr_a.ravel(), arr_b.ravel()])
-            mn, mx = float(both.min()), float(both.max())
+            both = np.concatenate([np.ravel(ds[a].values), np.ravel(ds[b].values)])
+            lo, hi = float(np.nanmin(both)), float(np.nanmax(both))
             if symmetric:
-                a_abs = max(abs(mn), abs(mx))
-                if vmin is None: vmin = -a_abs
-                if vmax is None: vmax = +a_abs
-            else:
-                if vmin is None: vmin = mn
-                if vmax is None: vmax = mx
+                lo, hi = -max(abs(lo), abs(hi)), max(abs(lo), abs(hi))
+            vmin = lo if vmin is None else vmin
+            vmax = hi if vmax is None else vmax
 
-        a_b64 = pack_field(pa)
-        b_b64 = pack_field(pb)
-        bundle_js = _load_terraplot_bundle(terraplot_bundle)
-
-        center_js = f"[{center[0]}, {center[1]}]"
-        extent_js = (f", extent: [{extent[0]}, {extent[1]}, {extent[2]}, {extent[3]}]"
-                     if extent else "")
-        coastlines_js = "  m.addFeature('coastlines');\n" if coastlines else ""
-
-        units = pa.get("units", "") or pb.get("units", "")
-
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{title}</title>
-<style>
-{_SHARED_CSS}
-  body {{ display: flex; flex-direction: column; }}
-  #row {{ display: flex; flex: 1; min-height: 0; }}
-  .panel {{ flex: 1; position: relative; border-right: 1px solid #1d1d2a; min-height: 0; }}
-  .panel:last-child {{ border-right: none; }}
-  .panel .panel-label {{
-    position: absolute; top: .8rem; left: .8rem;
-    background: rgba(0,0,0,.6); padding: .25rem .6rem; border-radius: 4px;
-    font-size: .75rem; color: #cbd5e1; pointer-events: none; z-index: 4;
-  }}
-  .panel-map {{ width: 100%; height: 100%; }}
-  #shared-cbar {{
-    position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%);
-  }}
-</style>
-</head>
-<body>
-<div id="row">
-  <div class="panel">
-    <div class="panel-label">{a}</div>
-    <div id="map-a" class="panel-map"></div>
-  </div>
-  <div class="panel">
-    <div class="panel-label">{b}</div>
-    <div id="map-b" class="panel-map"></div>
-  </div>
-</div>
-<div id="shared-cbar"></div>
-{_IMPORTMAP}
-<script type="module">
-{bundle_js}
-
-const aData = await unpackField("{a_b64}");
-const bData = await unpackField("{b_b64}");
-
-const opts = {{ cmap: '{cmap}', alpha: {alpha}, vmin: {vmin}, vmax: {vmax} }};
-
-for (const [el, data] of [['#map-a', aData], ['#map-b', bData]]) {{
-  const m = new GeoMap(el, {{
-    projection: '{projection}',
-    center: {center_js}{extent_js},
-    background: 'transparent',
-    tooltip: true,
-  }});
-{coastlines_js}  m.pcolormesh(data.lons, data.lats, data.field, {{
-    ...opts, name: data.name, units: data.units,
-  }});
-}}
-
-new Colorbar('#shared-cbar', {{
-  cmap: '{cmap}', vmin: {vmin}, vmax: {vmax},
-  label: 'shared scale {units}', ticks: 5,
-}});
-</script>
-</body>
-</html>"""
-        p = Path(path)
-        p.write_text(html)
-        return p
+        fig = Figure(nrows=1, ncols=2)
+        kw = {"lon_dim": lon_dim, "lat_dim": lat_dim, "wrap_lon": wrap_lon}
+        for name in (a, b):
+            ax = fig.add_subplot(1, 2, len(fig.axes) + 1, projection=projection,
+                                 center=center, extent=extent)
+            ax.set_title(name)
+            ax._field("pcolormesh", ds[name],
+                      {"cmap": cmap, "alpha": alpha, "vmin": float(vmin), "vmax": float(vmax)}, kw)
+            if coastlines:
+                ax.add_feature("coastlines")
+        units = ds[a].attrs.get("units") or ds[b].attrs.get("units") or ""
+        fig.colorbar(label=f"shared scale [{units}]" if units else "shared scale")
+        return fig.to_html(path, title=title, terraplot_bundle=terraplot_bundle)

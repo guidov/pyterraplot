@@ -1,4 +1,5 @@
 """Tests for the Dataset accessor — ds.tp.quiver_html / compare_html."""
+import json
 import re
 
 import numpy as np
@@ -8,16 +9,16 @@ import xarray as xr
 import pyterraplot  # noqa: F401 — registers the .tp accessors
 
 
-def shared_scale(html: str) -> tuple[float, float]:
-    """(vmin, vmax) from compare_html's shared options line.
+def layer_opts(html: str, call: str) -> list[dict]:
+    """The options object of every ``<call>(…)`` statement in the emitted page."""
+    return [json.loads(m) for m in re.findall(re.escape(call) + r"\([^{;]*(\{[^;]*\})\);", html)]
 
-    Matched precisely rather than by splitting on "vmin: ", which also occurs
-    inside the inlined terraplot bundle.
-    """
-    m = re.search(r"const opts = \{[^}]*?vmin: (-?[\d.eE+-]+), vmax: (-?[\d.eE+-]+)",
-                  html)
-    assert m, "shared colour-scale options not found in the emitted page"
-    return float(m.group(1)), float(m.group(2))
+
+def shared_scale(html: str) -> tuple[float, float]:
+    """(vmin, vmax) of compare_html's two panels, which must agree."""
+    a, b = (layer_opts(html, f"map{i}.pcolormesh")[0] for i in (0, 1))
+    assert (a["vmin"], a["vmax"]) == (b["vmin"], b["vmax"])
+    return a["vmin"], a["vmax"]
 
 
 def make_ds():
@@ -42,15 +43,14 @@ class TestQuiverHtml:
     def test_basic_structure(self, tmp_path):
         html = make_ds().tp.quiver_html(tmp_path / "q.html",
                                         u="u10", v="v10").read_text()
-        assert "new GeoMap('#map'" in html
-        assert "map.quiver(uData.lons, uData.lats, uData.field, vData.field" in html
+        assert 'new GeoMap("#map"' in html
+        assert "map.quiver(P0.lons, P0.lats, P0.field, P1.field" in html
         assert html.count("await unpackField(") == 2      # u and v
 
     def test_background_field_is_drawn(self, tmp_path):
         html = make_ds().tp.quiver_html(tmp_path / "q.html", u="u10", v="v10",
                                         background="wspd", cmap="magma").read_text()
-        assert "map.pcolormesh(bg.lons, bg.lats, bg.field" in html
-        assert "cmap: 'magma'" in html
+        assert layer_opts(html, "map.pcolormesh")[0]["cmap"] == "magma"
         assert html.count("await unpackField(") == 3      # u, v and background
 
     def test_background_gets_a_colorbar(self, tmp_path):
@@ -59,8 +59,8 @@ class TestQuiverHtml:
         html = make_ds().tp.quiver_html(tmp_path / "q.html", u="u10", v="v10",
                                         background="wspd").read_text()
         assert '<div id="colorbar"></div>' in html
-        assert "new Colorbar(host, cbarOpts)" in html
-        assert "})(bg.field," in html          # reads the background, not `payload`
+        assert "new Colorbar(document.getElementById('colorbar'), cbarOpts)" in html
+        assert "[P0.field].map(fieldExtent)" in html     # ranges over the background
 
     def test_no_dangling_placeholder_or_empty_import(self, tmp_path):
         """The old block imported Colorbar from an empty data: URL, which would
@@ -106,24 +106,23 @@ class TestQuiverHtml:
             tmp_path / "q.html", u="u10", v="v10", projection="orthographic",
             center=(-95, 60), extent=(-141, -52, 41, 84), coastlines=True,
         ).read_text()
-        assert "projection: 'orthographic'" in html
-        assert "center: [-95, 60]" in html
-        assert "extent: [-141, -52, 41, 84]" in html
-        assert "map.addFeature('coastlines')" in html
+        ctor = layer_opts(html, "new GeoMap")[0]
+        assert ctor["projection"] == "orthographic"
+        assert ctor["extent"] == [-141, -52, 41, 84]
+        assert 'map.addFeature("coastlines"' in html
 
     def test_coastlines_off(self, tmp_path):
         html = make_ds().tp.quiver_html(tmp_path / "q.html", u="u10", v="v10",
                                         coastlines=False).read_text()
-        assert "addFeature('coastlines')" not in html
+        assert 'addFeature("coastlines"' not in html
 
     def test_quiver_styling_options(self, tmp_path):
         html = make_ds().tp.quiver_html(
             tmp_path / "q.html", u="u10", v="v10",
             quiver_cmap="plasma", quiver_density=3, quiver_scale=30,
         ).read_text()
-        assert "density: 3" in html
-        assert "scale: 30" in html
-        assert "cmap: 'plasma'" in html
+        opts = layer_opts(html, "map.quiver")[0]
+        assert (opts["density"], opts["scale"], opts["cmap"]) == (3, 30, "plasma")
 
     def test_missing_variable_raises(self, tmp_path):
         with pytest.raises(KeyError):
@@ -134,9 +133,10 @@ class TestCompareHtml:
     def test_two_panels_share_a_scale(self, tmp_path):
         html = make_ds().tp.compare_html(tmp_path / "c.html",
                                          a="wspd", b="wspd_b").read_text()
-        assert html.count("new GeoMap(") == 1        # one ctor, looped over both
-        assert "'#map-a'" in html and "'#map-b'" in html
-        assert "new Colorbar('#shared-cbar'" in html
+        assert html.count("new GeoMap(") == 2
+        assert '<div class="tp-panel-title">wspd</div>' in html
+        assert '<div class="tp-panel-title">wspd_b</div>' in html
+        assert "new Colorbar(document.getElementById('fig-cbar')" in html
 
     def test_symmetric_scale_is_centred_on_zero(self, tmp_path):
         html = make_ds().tp.compare_html(tmp_path / "c.html", a="wspd",

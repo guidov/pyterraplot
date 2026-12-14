@@ -12,6 +12,8 @@ from pathlib import Path
 
 import xarray as xr
 
+from .serialize import _LAT_NAMES, _LON_NAMES
+
 
 def serve(
     payload: dict[str, Any],
@@ -33,7 +35,7 @@ def serve(
     """
     try:
         import uvicorn
-        from fastapi import FastAPI, WebSocket
+        from fastapi import FastAPI, WebSocket, WebSocketDisconnect
         from fastapi.middleware.cors import CORSMiddleware
     except ImportError as e:
         raise ImportError(
@@ -69,7 +71,7 @@ def serve(
         try:
             while True:
                 await websocket.receive_text()  # keep alive
-        except Exception:
+        except WebSocketDisconnect:
             _ws_clients.remove(websocket)
 
     if open_browser:
@@ -92,7 +94,6 @@ def start_viewer(
     try:
         import uvicorn
         from fastapi import FastAPI
-        from fastapi.middleware.cors import CORSMiddleware
         from fastapi.responses import HTMLResponse, JSONResponse
     except ImportError as e:
         raise ImportError(
@@ -113,13 +114,9 @@ def start_viewer(
         "filename_title": filename_title
     }
 
+    # No CORS: the viewer page is served from this origin, and /browse lists
+    # local directories, which no other site may read.
     app = FastAPI(title="pyterraplot NetCDF Viewer")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["GET", "POST"],
-        allow_headers=["*"],
-    )
 
     @app.get("/health")
     async def health():
@@ -133,10 +130,8 @@ def start_viewer(
         for name in state["ds"].data_vars:
             da = state["ds"][name]
             # Ensure the DataArray has latitude and longitude dimensions
-            dims_lower = [d.lower() for d in da.dims]
-            has_lat = any(d in dims_lower for d in ["lat", "latitude", "y", "rlat"])
-            has_lon = any(d in dims_lower for d in ["lon", "longitude", "x", "rlon"])
-            if not (has_lat and has_lon):
+            dims_lower = {d.lower() for d in da.dims}
+            if not (dims_lower & _LAT_NAMES and dims_lower & _LON_NAMES):
                 continue
 
             levels = []
@@ -148,7 +143,7 @@ def start_viewer(
             times = []
             if "time" in da.dims:
                 t_vals = da["time"].values
-                if np.issubdtype(t_vals.dtype, np.datetime64) or np.issubdtype(t_vals.dtype, np.dtype('<M8[ns]')):
+                if np.issubdtype(t_vals.dtype, np.datetime64):
                     times = [str(t)[:19].replace('T', ' ') for t in t_vals]
                 else:
                     times = [float(t) for t in t_vals]
@@ -187,8 +182,7 @@ def start_viewer(
                 da = da.isel(vertical=0)
                 
         # Reduce any other remaining dimensions
-        keep = {"lat", "latitude", "y", "rlat", "lon", "longitude", "x", "rlon"}
-        extra = [d for d in da.dims if d.lower() not in keep]
+        extra = [d for d in da.dims if d.lower() not in _LAT_NAMES | _LON_NAMES]
         for d in extra:
             da = da.isel({d: 0})
 
@@ -206,16 +200,12 @@ def start_viewer(
             return JSONResponse({"error": f"File not found at {path_str}"}, status_code=400)
         try:
             new_ds = xr.open_dataset(p)
-            if hasattr(state["ds"], "close"):
-                try:
-                    state["ds"].close()
-                except Exception:
-                    pass
-            state["ds"] = new_ds
-            state["filename_title"] = p.name
-            return {"status": "success", "filename": p.name}
-        except Exception as ex:
-            return JSONResponse({"error": f"Failed to load dataset: {str(ex)}"}, status_code=500)
+        except (OSError, ValueError) as ex:      # not a dataset xarray can read
+            return JSONResponse({"error": f"Failed to load dataset: {ex}"}, status_code=400)
+        state["ds"].close()
+        state["ds"] = new_ds
+        state["filename_title"] = p.name
+        return {"status": "success", "filename": p.name}
 
     @app.get("/browse")
     async def browse_directory(path: str | None = None):
@@ -232,8 +222,8 @@ def start_viewer(
             
         try:
             entries = os.listdir(abs_path)
-        except Exception as e:
-            return JSONResponse({"error": f"Permission denied: {str(e)}"}, status_code=403)
+        except PermissionError as e:
+            return JSONResponse({"error": f"Permission denied: {e}"}, status_code=403)
             
         dirs = []
         files = []
@@ -242,13 +232,10 @@ def start_viewer(
             if entry.startswith("."):
                 continue
             entry_path = os.path.join(abs_path, entry)
-            try:
-                if os.path.isdir(entry_path):
-                    dirs.append({"name": entry, "path": entry_path})
-                elif os.path.isfile(entry_path) and entry.endswith(".nc"):
-                    files.append({"name": entry, "path": entry_path})
-            except Exception:
-                pass
+            if os.path.isdir(entry_path):
+                dirs.append({"name": entry, "path": entry_path})
+            elif os.path.isfile(entry_path) and entry.endswith(".nc"):
+                files.append({"name": entry, "path": entry_path})
                 
         parent = os.path.dirname(abs_path) if abs_path != "/" else None
         
@@ -261,9 +248,9 @@ def start_viewer(
 
     @app.get("/", response_class=HTMLResponse)
     async def get_viewer_page():
-        from .accessor import _load_terraplot_bundle, _SHARED_CSS, _IMPORTMAP
+        from .page import IMPORTMAP, SHARED_CSS, load_bundle
         from .colormaps import cmap_options_html
-        bundle_js = _load_terraplot_bundle(None)
+        bundle_js = load_bundle(None)
         cmap_options = cmap_options_html()
         
         html_content = f"""<!DOCTYPE html>
@@ -274,7 +261,7 @@ def start_viewer(
 <title>pyterraplot NetCDF Viewer</title>
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;700&display=swap" rel="stylesheet">
 <style>
-{_SHARED_CSS}
+{SHARED_CSS}
 
 body {{
     font-family: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -620,7 +607,7 @@ input[type="range"]::-webkit-slider-thumb:hover {{
     </div>
 </div>
 
-{_IMPORTMAP}
+{IMPORTMAP}
 <script type="module">
 {bundle_js}
 

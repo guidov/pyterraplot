@@ -38,6 +38,7 @@ Size reduction for typical S2S global grid (0.25°, 1440×721):
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import json as _json
 import struct
@@ -145,24 +146,11 @@ def pack_frames(compact: dict[str, Any], *, binary: bool = False) -> str | bytes
 # ── helpers ────────────────────────────────────────────────────────────────────
 
 def _to_float32(field: Any, nlat: int, nlon: int) -> np.ndarray:
-    """Convert a field (nested list-of-lists with possible None, or ndarray) to float32."""
-    if isinstance(field, np.ndarray):
-        return np.asarray(field, dtype="<f4").reshape(nlat, nlon)
-
-    arr = np.empty((nlat, nlon), dtype="<f4")
-    for j, row in enumerate(field):
-        for i, v in enumerate(row):
-            arr[j, i] = float("nan") if v is None else float(v)
-    return arr
+    """A field (ndarray, or nested lists with None for missing) as float32;
+    numpy turns None into NaN when the dtype is given."""
+    return np.asarray(field, dtype="<f4").reshape(nlat, nlon)
 
 
 def _compress(raw: bytes, *, binary: bool = False) -> str | bytes:
     gz = gzip.compress(raw, compresslevel=6)
-    if binary:
-        return gz
-    import base64
-    return base64.b64encode(gz).decode("ascii")
-
-
-def _compress_b64(raw: bytes) -> str:
-    return _compress(raw)  # type: ignore[return-value]
+    return gz if binary else base64.b64encode(gz).decode("ascii")

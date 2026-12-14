@@ -39,9 +39,8 @@ from . import crs as _crs
 from . import feature as _feature
 from . import geodesy
 from .binary import pack_field, pack_frames
-from .accessor import (
-    _COLORBAR_JS, _IMPORTMAP, _SHARED_CSS, _load_terraplot_bundle,
-)
+from .frames import frame_labels
+from .page import IMPORTMAP, SHARED_CSS, colorbar_js, esc, iframe, load_bundle
 
 _FIELD_KINDS = ("pcolormesh", "contourf", "contour")
 
@@ -61,11 +60,9 @@ class Axes:
     ----------
     projection : CRS instance, projection name, or None
         ``None`` (default) or :class:`~pyterraplot.crs.Globe3D` renders the
-        interactive 3D globe. Any other :mod:`pyterraplot.crs` projection —
-        or a bare terraplot projection name for backwards compatibility —
-        renders a flat 2D map.
-    globe : bool, optional
-        Legacy switch, inferred from ``projection`` when omitted.
+        interactive 3D globe. Any other :mod:`pyterraplot.crs` projection, or
+        a terraplot projection name such as ``"naturalEarth"``, renders a flat
+        2D map.
     center : (lon, lat), optional
         Map centre; defaults to the projection's central longitude/latitude.
     extent : (lon0, lon1, lat0, lat1), optional
@@ -90,7 +87,6 @@ class Axes:
         self,
         projection: "_crs.CRS | str | None" = None,
         *,
-        globe: bool | None = None,
         center: tuple[float, float] | None = None,
         extent: tuple[float, float, float, float] | None = None,
         spin: bool = True,
@@ -101,7 +97,7 @@ class Axes:
         graticule: bool | None = None,
         _payloads: dict[int, dict[str, Any]] | None = None,
     ):
-        self.crs, self.projection, self.globe = self._resolve_projection(projection, globe)
+        self.crs, self.projection, self.globe = self._resolve_projection(projection)
 
         if center is None and self.crs is not None and not self.crs.is_globe:
             center = self.crs.center
@@ -128,13 +124,12 @@ class Axes:
         self._title: str | None = None
         self._legend: dict[str, Any] | None = None
         self._legend_entries: list[dict[str, Any]] = []
-        self._cbar_opts: dict[str, Any] | None = None
         self._anim: dict[str, Any] | None = None
 
     # ── projection resolution ────────────────────────────────────────────────
 
     @staticmethod
-    def _resolve_projection(projection, globe):
+    def _resolve_projection(projection) -> tuple["_crs.CRS | None", str | None, bool]:
         """Normalise the projection argument into (CRS|None, name|None, is_globe)."""
         if isinstance(projection, _crs.CRS):
             if projection.is_transform_only:
@@ -144,32 +139,20 @@ class Axes:
                     "not as projection= to Axes()."
                 )
             is_globe = projection.is_globe
-            if globe is True and not is_globe:
-                raise ValueError(
-                    f"globe=True conflicts with projection={projection!r}. "
-                    "Use projection=ccrs.Globe3D() for the 3D globe."
-                )
-            if globe is False and is_globe:
-                raise ValueError("globe=False conflicts with projection=Globe3D()")
             return (projection, None if is_globe else projection.tp_name, is_globe)
 
         if isinstance(projection, str):
-            # Bare projection names stay supported; look up a CRS when the name
-            # matches one so parallels and clip angles still apply.
-            if globe is True:
-                raise ValueError("globe=True conflicts with a 2D projection name")
+            # A name matching a CRS brings that CRS's parallels and clip angles;
+            # any other name goes to terraplot as-is.
             try:
                 resolved = _crs.get(projection)
-            except (ValueError, TypeError):
+            except ValueError:
                 resolved = None
-            if resolved is not None and (resolved.is_globe
-                                         or resolved.is_transform_only):
+            if resolved is not None and (resolved.is_globe or resolved.is_transform_only):
                 resolved = None          # not a drawable flat projection
             return (resolved, projection, False)
 
         if projection is None:
-            if globe is False:
-                raise ValueError("Set globe=False only together with projection=...")
             return (None, None, True)
 
         raise TypeError(
@@ -647,34 +630,32 @@ class Axes:
         return self
 
     def colorbar(self, da: xr.DataArray | None = None, **opts) -> "Axes":
-        """Add a colorbar primitive to the axes.
+        """Add a colorbar.
 
         Parameters
         ----------
-        da : optional DataArray whose field values and metadata (cmap, vmin, vmax,
-             units, long_name) provide defaults for the colorbar. If omitted,
-             inherits from the preceding or first plotted field layer.
-        **opts : Colorbar widget options:
-            orientation : 'horizontal' | 'vertical' (default 'horizontal')
-            position    : 'bottom' | 'top' | 'left' | 'right' (default 'bottom')
-            panel       : bool (default True, translucent backing)
-            background  : str (default 'rgba(0,0,0,0.65)')
-            scale       : 'linear' | 'log' | 'symlog' | 'power' | 'sqrt'
-            power       : float (exponent for power scale)
-            linthresh   : float (threshold for symlog scale)
-            ticks       : int or list of numeric tick values
-            format      : tick label formatter
-            width       : int (length in px)
-            height      : int (thickness in px)
-            label       : str (colorbar title text)
-            cmap        : str (colormap name)
-            vmin, vmax  : float (data range)
+        da : optional DataArray whose label (long_name [units]) and data range
+             the bar uses. Without it the bar follows the most recent field
+             layer, or the animation.
+        **opts : terraplot Colorbar options. ``cmap``, ``vmin``, ``vmax``,
+            ``scale`` (with ``power``/``linthresh``) and, for a contourf
+            layer, ``levels`` default to the field's own, so the bar shows
+            exactly the colours on the map.
+
+            orientation : 'horizontal' | 'vertical'
+            position    : 'bottom' | 'top' | 'left' | 'right' pins the bar to
+                          that edge; by default it sits in the page's bottom
+                          dock, above any animation controls
+            ticks       : tick count (round values are chosen) or explicit values
+            format      : tick labels — '.Nf' (N decimals), '.Ng', 'd' or '.N%'
+            label       : title text
+            width, height, panel, background
 
         Example
         -------
-        >>> ax.pcolormesh(precip, cmap='YlGnBu')
-        >>> ax.colorbar(orientation='vertical', position='right', scale='sqrt',
-        ...             ticks=[0, 1, 2, 5, 10, 20, 35])
+        >>> ax.pcolormesh(precip, cmap='YlGnBu', scale='sqrt', vmin=0, vmax=35)
+        >>> ax.colorbar(orientation='vertical', position='right',
+        ...             ticks=[0, 1, 2, 5, 10, 20, 35], format='.0f')
         """
         target_id = None
         if da is not None:
@@ -686,14 +667,31 @@ class Axes:
         return self
 
     def animate(self, da: xr.DataArray, dim: str, *, kind: str = "pcolormesh",
-                interval: int = 800, **layer_opts) -> "Axes":
-        """Animate a multi-step DataArray; static layers stay on top."""
+                interval: int = 800, loop: bool = True, controls: bool = True,
+                labels: str | Sequence[str] | None = None,
+                lon_dim: str | None = None, lat_dim: str | None = None,
+                wrap_lon: bool = True, **layer_opts) -> "Axes":
+        """Animate a DataArray along ``dim``; static layers stay on top.
+
+        ``kind`` is 'pcolormesh', 'contourf' or 'contour', and ``layer_opts``
+        are its options (cmap, vmin, vmax, levels, …). ``controls`` adds a
+        play/pause button, a keyboard-operable time slider and a readout of
+        the frame label. ``labels`` names the frames: a strftime format for a
+        datetime coordinate (``"%a %d %b %H:%M UTC"``), or one string per
+        frame; by default datetimes read "2026-12-14 12:00", timedeltas
+        "+6 h", and anything else its plain value.
+        """
         if self._anim is not None:
             raise ValueError("Only one animate() per Axes")
-        self._anim = dict(
-            compact=da.tp.frames_compact(dim=dim),
-            kind=kind, interval=interval, layer_opts=layer_opts,
-        )
+        if kind not in _FIELD_KINDS:
+            raise ValueError(f"kind must be one of {_FIELD_KINDS}, got {kind!r}")
+        compact = da.tp.frames_compact(dim=dim, lon_dim=lon_dim, lat_dim=lat_dim,
+                                       wrap_lon=wrap_lon)
+        if labels is not None:
+            for frame, text in zip(compact["frames"], frame_labels(da[dim].values, labels)):
+                frame["coord_value"] = text
+        self._anim = dict(compact=compact, kind=kind, interval=interval, loop=loop,
+                          controls=controls, layer_opts=_js_keys(layer_opts))
         return self
 
     # ── rendering ────────────────────────────────────────────────────────────
@@ -711,35 +709,28 @@ class Axes:
         return self.to_html(path, **kw)
 
     def _repr_html_(self) -> str:
-        try:
-            html = self._render_html(title=self._title or "terraplot", height_px=420)
-            srcdoc = html.replace("&", "&amp;").replace('"', "&quot;")
-            return (
-                f'<iframe srcdoc="{srcdoc}" width="100%" height="440" '
-                f'style="border:1px solid rgba(255,255,255,.1); border-radius:6px;"></iframe>'
-            )
-        except Exception as e:  # pragma: no cover — Jupyter must never crash
-            return f"<pre>pyterraplot Axes render failed: {e}</pre>"
+        return iframe(self._render_html(title=self._title or "terraplot", height_px=420), 440)
 
     # ── internals ────────────────────────────────────────────────────────────
 
-    def _register(self, da: xr.DataArray) -> str:
+    def _register(self, da: xr.DataArray, **serialize_kw) -> str:
         key = id(da)
         if key not in self._payloads:
             self._payloads[key] = {
                 "da": da,                                   # pin the object: keeps id() valid
                 "var": f"P{len(self._payloads)}",
-                "payload": da.tp.to_dict(),
+                "payload": da.tp.to_dict(**serialize_kw),
             }
         return self._payloads[key]["var"]
 
-    def _field(self, kind: str, da: xr.DataArray, opts: dict) -> "Axes":
+    def _field(self, kind: str, da: xr.DataArray, opts: dict,
+               serialize_kw: dict[str, Any] | None = None) -> "Axes":
         if kind not in _FIELD_KINDS:
             raise ValueError(f"unknown field kind {kind!r}")
         if not hasattr(da, "tp"):
             raise TypeError(f"{kind}() expects an xarray DataArray")
         label = opts.pop("label", None)
-        var = self._register(da)
+        var = self._register(da, **(serialize_kw or {}))
         js_opts = _js_keys(opts)
         self._calls.append(("field", kind, var, js_opts))
         self._add_legend_entry(label, "line" if kind == "contour" else "patch",
@@ -767,26 +758,25 @@ class Axes:
     def _ctor_js(self, map_var: str, selector: str) -> str:
         """The `const <map_var> = new GeoMap(...)` (or GeoSphere) statement."""
         if self.globe:
-            cen_lon, cen_lat = self.center[0], self.center[1]
+            cen_lon, cen_lat = self.center
             alt = 2.5
             if self.extent:
                 cen_lon = (self.extent[0] + self.extent[1]) / 2.0
                 cen_lat = (self.extent[2] + self.extent[3]) / 2.0
                 span = max(abs(self.extent[1] - self.extent[0]), abs(self.extent[3] - self.extent[2]))
-                # Close-up altitude for regional extents
-                alt = max(1.06, min(2.5, 1.02 + (span / 60.0) * 0.8))
-            ctor = (f"new GeoSphere('{selector}', {{ earthSurface: "
-                    f"'{self.earth_surface}', autoRotate: {str(self.spin).lower()} }});\n"
-                    f"{map_var}.setPointOfView({{ lat: {cen_lat:.2f}, "
-                    f"lng: {cen_lon:.2f}, altitude: {alt:.2f} }});")
-            return f"const {map_var} = {ctor}"
+                alt = max(1.06, min(2.5, 1.02 + (span / 60.0) * 0.8))   # close-up for regional extents
+            opts: dict[str, Any] = {"earthSurface": self.earth_surface, "autoRotate": self.spin}
+            if self.background:
+                opts["background"] = self.background
+            pov = {"lat": round(cen_lat, 2), "lng": round(cen_lon, 2), "altitude": round(alt, 2)}
+            return (f"const {map_var} = new GeoSphere({json.dumps(selector)}, {json.dumps(opts)});\n"
+                    f"{map_var}.setPointOfView({json.dumps(pov)});")
 
-        opts: dict[str, Any] = {}
-        if self.crs is not None and not self.crs.is_globe:
+        opts = {}
+        if self.crs is not None:
             opts.update(self.crs.to_js())
         else:
             opts["projection"] = self.projection or "equirectangular"
-            opts["center"] = [self.center[0], self.center[1]]
         # An explicit center= argument wins over the projection's own.
         if "rotate" not in opts:
             opts["center"] = [self.center[0], self.center[1]]
@@ -800,45 +790,27 @@ class Axes:
         elif any(c[0] == "gridlines" for c in self._calls):
             # gridlines() supersedes the built-in grid; don't draw both.
             opts["graticule"] = False
-        return f"const {map_var} = new GeoMap('{selector}', {json.dumps(opts)});"
+        return f"const {map_var} = new GeoMap({json.dumps(selector)}, {json.dumps(opts)});"
 
-    def _layers_js(self, map_var: str,
-                   cbar_host: str | None = None) -> tuple[list[str], dict]:
+    def _layers_js(self, map_var: str, cbar_host_js: str) -> tuple[list[str], dict]:
         """Emit the per-layer statements. Returns (lines, colorbar metadata)."""
         lines: list[str] = []
-        last_field_opts = None
-        last_field_var = None
-        first_field_opts = None
-        first_field_var = None
-        has_explicit_cbar = any(call[0] == "colorbar" for call in self._calls)
-
         for call in self._calls:
             op = call[0]
             if op == "field":
                 _, kind, var, opts = call
                 lines.append(f"{map_var}.{kind}({var}.lons, {var}.lats, {var}.field, "
                              f"{json.dumps(opts)});")
-                last_field_opts = opts
-                last_field_var = var
-                if first_field_opts is None and kind in ("pcolormesh", "contourf"):
-                    first_field_opts = opts
-                    first_field_var = var
             elif op == "feature":
                 _, name, opts = call
-                lines.append(f"{map_var}.addFeature('{name}', {json.dumps(opts)});")
+                lines.append(f"{map_var}.addFeature({json.dumps(name)}, {json.dumps(opts)});")
             elif op == "gridlines":
                 lines.append(f"{map_var}.gridlines({json.dumps(call[1])});")
-            elif op == "quiver":
+            elif op in ("quiver", "barbs"):
                 _, uid, vid, opts = call
                 u = self._payloads[uid]["var"]
                 v = self._payloads[vid]["var"]
-                lines.append(f"{map_var}.quiver({u}.lons, {u}.lats, {u}.field, "
-                             f"{v}.field, {json.dumps(opts)});")
-            elif op == "barbs":
-                _, uid, vid, opts = call
-                u = self._payloads[uid]["var"]
-                v = self._payloads[vid]["var"]
-                lines.append(f"{map_var}.barbs({u}.lons, {u}.lats, {u}.field, "
+                lines.append(f"{map_var}.{op}({u}.lons, {u}.lats, {u}.field, "
                              f"{v}.field, {json.dumps(opts)});")
             elif op == "plot":
                 _, coords, style = call
@@ -848,8 +820,8 @@ class Axes:
                 lines.append(f"{map_var}.scatter({json.dumps(lon_list)}, "
                              f"{json.dumps(lat_list)}, {json.dumps(style)});")
             elif op == "text":
-                _, lon, lat, s, style = call
-                lines.append(f"{map_var}.text({lon}, {lat}, {json.dumps(s)}, "
+                _, lon, lat, text, style = call
+                lines.append(f"{map_var}.text({lon}, {lat}, {json.dumps(text)}, "
                              f"{json.dumps(style)});")
             elif op == "geojson":
                 _, geom, style = call
@@ -857,76 +829,87 @@ class Axes:
                              f"{json.dumps(style)});")
             elif op == "marker":
                 m = call[1]
-                lat_v = int(m['lat']) if isinstance(m['lat'], (int, float)) and float(m['lat']).is_integer() else m['lat']
-                lon_v = int(m['lon']) if isinstance(m['lon'], (int, float)) and float(m['lon']).is_integer() else m['lon']
-                lines.append(f"{map_var}.marker({lat_v}, {lon_v}, {json.dumps(m)});\n")
+                lines.append(f"{map_var}.marker({m['lat']}, {m['lon']}, {json.dumps(m)});")
             elif op == "colorbar":
                 _, target_id, cbar_opts = call
-                cbar_cfg = dict(cbar_opts)
-                target_var = (self._payloads[target_id]["var"]
-                              if target_id and target_id in self._payloads
-                              else (last_field_var or first_field_var))
-                f_opts = last_field_opts or first_field_opts or {}
-                for key in ("cmap", "vmin", "vmax"):
-                    if key not in cbar_cfg and key in f_opts:
-                        cbar_cfg[key] = f_opts[key]
-                if "label" not in cbar_cfg:
-                    if target_id and target_id in self._payloads:
-                        p = self._payloads[target_id]["payload"]
-                        ln = p.get("long_name") or p.get("name") or ""
-                        u = p.get("units", "")
-                        cbar_cfg["label"] = f"{ln} [{u}]" if u else ln
-                field_ref = f"{target_var}.field" if target_var else "[]"
-                host_js = (f"document.querySelector('{cbar_host}')"
-                           if cbar_host else "document.body.appendChild("
-                                             "document.createElement('div'))")
-                lines.append(f"""(() => {{
-  const cbarOpts = {json.dumps(cbar_cfg)};
-  let lo = cbarOpts.vmin, hi = cbarOpts.vmax;
-  const f = {field_ref};
-  if (lo == null || hi == null) {{
-    lo = Infinity; hi = -Infinity;
-    const iterable = ArrayBuffer.isView(f) ? f : f.flat(Infinity);
-    for (const v of iterable) {{
-      if (v != null && isFinite(v)) {{ if (v < lo) lo = v; if (v > hi) hi = v; }}
-    }}
-    cbarOpts.vmin = lo; cbarOpts.vmax = hi;
-  }}
-  const host = {host_js};
-  new Colorbar(host, cbarOpts);
-}})();""")
+                target = self._payloads.get(target_id) if target_id is not None else None
+                source = self._colorbar_source(map_var, target)
+                if source is None:
+                    raise ValueError("colorbar() needs a field layer, an animation, or a DataArray")
+                lines.append(self._colorbar_stmt(cbar_host_js, cbar_opts, *source))
 
         meta = {
-            "has_explicit_cbar": has_explicit_cbar,
-            "first_field_opts": first_field_opts,
-            "first_field_var": first_field_var,
+            "has_explicit_cbar": any(c[0] == "colorbar" for c in self._calls),
+            "fallback": self._colorbar_source(map_var, contours=False),
         }
         return lines, meta
 
-    def _anim_js(self, map_var: str) -> str:
+    def _colorbar_source(self, map_var: str, target: dict | None = None,
+                         contours: bool = True) -> tuple[dict, dict, str] | None:
+        """(field options, payload metadata, JS array of fields) behind a
+        colorbar: the target DataArray's, else the newest filled layer's (or,
+        with ``contours``, isoline layer's), else the animation's."""
+        fields = [c for c in self._calls if c[0] == "field"]
+        if target is not None:
+            match = next((c for c in reversed(fields) if c[2] == target["var"]), None)
+            opts = {**match[3], "_kind": match[1]} if match else {}
+            return opts, target["payload"], f"[{target['var']}.field]"
+        fills = [c for c in fields if c[1] != "contour"] or (fields if contours else [])
+        if fills:
+            _, kind, var, opts = fills[-1]
+            payload = next(e["payload"] for e in self._payloads.values() if e["var"] == var)
+            return {**opts, "_kind": kind}, payload, f"[{var}.field]"
+        if self._anim:
+            a = self._anim
+            return ({**a["layer_opts"], "_kind": a["kind"]}, a["compact"],
+                    f"{_anim_vars(map_var)[0]}.frames.map(f => f.field)")
+        return None
+
+    @staticmethod
+    def _colorbar_stmt(host_js: str, cbar_opts: dict, field_opts: dict,
+                       payload: dict, fields_js: str) -> str:
+        """Colorbar statement whose colours, range and banding follow the field."""
+        cfg = dict(cbar_opts)
+        for key in ("cmap", "vmin", "vmax", "scale", "power", "linthresh"):
+            if key not in cfg and key in field_opts:
+                cfg[key] = field_opts[key]
+        if field_opts.get("_kind") == "contourf" and "levels" not in cfg:
+            cfg["levels"] = field_opts.get("levels", 12)
+        cfg.setdefault("cmap", "viridis")
+        cfg.setdefault("label", _payload_label(payload))
+        cfg.setdefault("position", None)      # sits in the page's bottom dock
+        return colorbar_js(host_js, cfg, fields_js)
+
+    def _colorbar_pinned(self) -> bool:
+        """Whether a colorbar is pinned to an edge, rather than docked at the bottom."""
+        return any(c[0] == "colorbar" and c[2].get("position") for c in self._calls)
+
+    def _controls_div(self, host_id: str) -> str:
+        return f'<div id="{host_id}"></div>' if self._anim and self._anim["controls"] else ""
+
+    def _anim_decl_js(self, map_var: str) -> str:
+        """`const F0 = await unpackFrames(…)`, before any layer may read it."""
+        if not self._anim:
+            return ""
+        return f'const {_anim_vars(map_var)[0]} = await unpackFrames("{pack_frames(self._anim["compact"])}");'
+
+    def _anim_start_js(self, map_var: str, controls_host_js: str) -> str:
         if not self._anim:
             return ""
         a = self._anim
-        b64 = pack_frames(a["compact"])
-        lopts = _js_keys(dict(a["layer_opts"]))
-        # "map" -> F0 (single Axes), "map3" -> F3 (panel 3 of a Figure)
-        var = "F" + (map_var[3:] or "0")
-        return (f'const {var} = await unpackFrames("{b64}");\n'
-                f"{map_var}.animate({var}, {{ type: '{a['kind']}', "
-                f"interval: {a['interval']}, layerOptions: {json.dumps(lopts)} }});")
+        frames_var, anim_var = _anim_vars(map_var)
+        opts = {"type": a["kind"], "interval": a["interval"], "loop": a["loop"],
+                "layerOptions": a["layer_opts"]}
+        js = f"const {anim_var} = {map_var}.animate({frames_var}, {json.dumps(opts)});"
+        if a["controls"]:
+            js += f"\nnew AnimationControls({controls_host_js}, {anim_var}, {{ position: null }});"
+        return js
 
     def _label_text(self) -> str:
-        first = next(iter(self._payloads.values()), None)
-        if first:
-            payload = first["payload"]
-            long_name = payload.get("long_name") or payload.get("name") or ""
-            units = payload.get("units", "")
-            label = f"{long_name} [{units}]" if units else long_name
-        else:
-            label = ""
-        if self._title:
-            label = f"{self._title} — {label}" if label else self._title
-        return label
+        """The page label: the title, then the main field's "long_name [units]"."""
+        source = self._colorbar_source("map")
+        parts = [self._title, _payload_label(source[1]) if source else None]
+        return " — ".join(p for p in parts if p)
 
     def _legend_html(self) -> str:
         if not self._legend or not self._legend_entries:
@@ -949,58 +932,52 @@ class Axes:
                 swatch = (f'<span class="tp-swatch-box" '
                           f'style="background:{e["color"]}"></span>')
             rows.append(f'<div class="tp-legend-row">{swatch}'
-                        f'<span>{_esc(e["label"])}</span></div>')
-        title = (f'<div class="tp-legend-title">{_esc(self._legend["title"])}</div>'
+                        f'<span>{esc(e["label"])}</span></div>')
+        title = (f'<div class="tp-legend-title">{esc(self._legend["title"])}</div>'
                  if self._legend.get("title") else "")
         return (f'<div class="tp-legend" style="{pos} '
                 f'background:{self._legend["background"]}">{title}'
                 + "".join(rows) + "</div>")
 
-    def _render_html(self, *, title="terraplot", binary=True,
-                     terraplot_bundle=None, height_px=None) -> str:
-        bundle_js = _load_terraplot_bundle(terraplot_bundle)
-
-        ctor = self._ctor_js("map", "#map")
-        decls = _payload_decls(self._payloads, binary)
-        lines, meta = self._layers_js("map")
-        anim_js = self._anim_js("map")
-
-        label = self._label_text()
-        if self._title:
-            title = self._title
-
-        colorbar_js = _fallback_colorbar_js(
-            meta, self._payloads, self._cbar_opts, label)
-
-        map_height = (f"{height_px or self.height_px}px"
-                      if (height_px or self.height_px) else "100vh")
+    def _render_html(self, *, title: str = "terraplot", binary: bool = True,
+                     terraplot_bundle=None, height_px: int | None = None) -> str:
+        cbar_host = "document.getElementById('colorbar')"
+        lines, meta = self._layers_js("map", cbar_host)
+        fallback = ""
+        if not meta["has_explicit_cbar"] and meta["fallback"] is not None:
+            fallback = self._colorbar_stmt(cbar_host, {}, *meta["fallback"])
+        cbar_div = '<div id="colorbar"></div>' if meta["has_explicit_cbar"] or fallback else ""
+        pinned = self._colorbar_pinned()
+        dock = ("" if pinned else cbar_div) + self._controls_div("controls")
+        map_height = f"{height_px or self.height_px}px" if (height_px or self.height_px) else "100vh"
 
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{title}</title>
+<title>{esc(self._title or title)}</title>
 <style>
-{_SHARED_CSS}
+{SHARED_CSS}
 {_LEGEND_CSS}
   #map {{ width: 100vw; height: {map_height}; }}
 </style>
 </head>
 <body>
 <div id="map"></div>
-<div id="label">{label}</div>
-<div id="colorbar"></div>
+<div id="label">{esc(self._label_text())}</div>
+{cbar_div if pinned else ""}<div class="tp-dock">{dock}</div>
 {self._legend_html()}
-{_IMPORTMAP}
+{IMPORTMAP}
 <script type="module">
-{bundle_js}
+{load_bundle(terraplot_bundle)}
 
-{ctor}
-{chr(10).join(decls)}
+{self._ctor_js("map", "#map")}
+{chr(10).join(_payload_decls(self._payloads, binary))}
+{self._anim_decl_js("map")}
 {chr(10).join(lines)}
-{anim_js}
-{colorbar_js}
+{self._anim_start_js("map", "document.getElementById('controls')")}
+{fallback}
 </script>
 </body>
 </html>"""
@@ -1034,25 +1011,17 @@ def _payload_decls(payloads: dict[int, dict[str, Any]], binary: bool) -> list[st
     return decls
 
 
-def _fallback_colorbar_js(meta: dict, payloads: dict, cbar_opts, label: str) -> str:
-    """The auto-derived colorbar, used when no colorbar() call was made."""
-    first_field_opts = meta.get("first_field_opts")
-    if meta.get("has_explicit_cbar") or not (first_field_opts or cbar_opts):
-        return ""
-    cbar_src = dict(cbar_opts or {})
-    if first_field_opts:
-        cbar_src.setdefault("cmap", first_field_opts.get("cmap", "viridis"))
-        cbar_src.setdefault("vmin", first_field_opts.get("vmin"))
-        cbar_src.setdefault("vmax", first_field_opts.get("vmax"))
-    if label and "label" not in cbar_src:
-        cbar_src["label"] = label
-    cvar = next(iter(payloads.values()), None)
-    return (
-        _COLORBAR_JS
-        .replace("})(payload.field,",
-                 f"}})({cvar['var']}.field," if cvar else "})([],", 1)
-        .replace("CBAR_OPTS", json.dumps(cbar_src))
-    )
+def _anim_vars(map_var: str) -> tuple[str, str]:
+    """Frames and animation variable names: "map" → F0/A0, "map3" → F3/A3."""
+    n = map_var[3:] or "0"
+    return f"F{n}", f"A{n}"
+
+
+def _payload_label(payload: dict) -> str:
+    """"long_name [units]" from a field or frames payload."""
+    name = payload.get("long_name") or payload.get("name") or ""
+    units = payload.get("units", "")
+    return f"{name} [{units}]" if units else name
 
 
 def _js_keys(opts: dict[str, Any]) -> dict[str, Any]:
@@ -1160,8 +1129,3 @@ def _vector_grid(u: xr.DataArray, v: xr.DataArray):
             f"u and v must share a grid; got {uu.shape} and {vv.shape}"
         )
     return lons, lats, uu, vv
-
-
-def _esc(text: str) -> str:
-    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;"))

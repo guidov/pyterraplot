@@ -1,4 +1,5 @@
 """Tests for the matplotlib-style Figure / subplots layer."""
+import json
 import numpy as np
 import pytest
 import xarray as xr
@@ -129,8 +130,8 @@ class TestFigureRendering:
         fig.add_subplot(1, 2, 1)                                  # globe
         fig.add_subplot(1, 2, 2, projection=ccrs.Robinson())      # flat
         html = fig.to_html(tmp_path / "gm.html").read_text()
-        assert "new GeoSphere('#map0'" in html
-        assert "new GeoMap('#map1'" in html
+        assert 'new GeoSphere("#map0"' in html
+        assert 'new GeoMap("#map1"' in html
 
     def test_panel_titles(self, tmp_path):
         fig, axes = tp.subplots(1, 2, projection=ccrs.PlateCarree())
@@ -213,8 +214,8 @@ class TestFigureColorbar:
             ax.pcolormesh(make_da(), cmap="viridis")
             ax.colorbar(orientation="vertical")
         html = fig.to_html(tmp_path / "pc.html").read_text()
-        assert "document.querySelector('#cbar-map0')" in html
-        assert "document.querySelector('#cbar-map1')" in html
+        assert "document.getElementById('cbar-map0')" in html
+        assert "document.getElementById('cbar-map1')" in html
 
 
 class TestFigureAnimation:
@@ -233,3 +234,24 @@ class TestFigureAnimation:
 def test_exported_from_package():
     assert tp.Figure is Figure
     assert callable(tp.figure) and callable(tp.subplots)
+
+
+def test_figure_colorbar_follows_an_animated_panel(tmp_path):
+    fig, (a, b) = tp.subplots(1, 2)
+    da = make_da()
+    a.animate(da.expand_dims(step=range(2)), dim="step", kind="contourf", levels=5, cmap="magma")
+    b.pcolormesh(da, cmap="magma")
+    fig.colorbar(a)
+    html = fig.to_html(tmp_path / "f.html").read_text()
+    opts = json.loads(html.split("const cbarOpts = ")[1].split(";")[0])
+    assert (opts["cmap"], opts["levels"]) == ("magma", 5)
+    assert "[P0.field, ...F0.frames.map(f => f.field)].map(fieldExtent)" in html
+    assert "new AnimationControls(document.getElementById('anim-map0'), A0" in html
+
+
+def test_figure_colorbar_needs_a_field():
+    fig, ax = tp.subplots()
+    ax.coastlines()
+    with pytest.raises(ValueError, match="needs a panel"):
+        fig.colorbar()
+

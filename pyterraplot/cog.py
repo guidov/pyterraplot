@@ -94,7 +94,4 @@ def to_cog(
         with open(tmp, "rb") as fh:
             return fh.read()
     finally:
-        try:
-            os.unlink(tmp)
-        except OSError:  # pragma: no cover
-            pass
+        os.unlink(tmp)
